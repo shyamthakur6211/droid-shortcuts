@@ -1,0 +1,466 @@
+name: Build Droid Shortcuts APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-droid-shortcuts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Ensure Android SDK 34 is available
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMGR="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMGR="$(command -v sdkmanager || true)"
+          fi
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          else
+            echo "Warning: sdkmanager not found; relying on pre-installed Android SDK."
+          fi
+          echo "sdk.dir=$SDK_DIR" > local.properties
+
+      - name: Step 1 - Generate Gradle Config, Manifest, and Vector Resources
+        run: |
+          mkdir -p app/src/main/java/com/droidshortcuts/app/data \
+                   app/src/main/java/com/droidshortcuts/app/engine \
+                   app/src/main/java/com/droidshortcuts/app/scheduler \
+                   app/src/main/java/com/droidshortcuts/app/ui/theme \
+                   app/src/main/res/values \
+                   app/src/main/res/drawable \
+                   app/src/main/res/mipmap-anydpi-v26 \
+                   app/src/test/java/com/droidshortcuts/app
+
+          cat << 'SETTINGS_GRADLE_EOF' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DroidShortcuts"
+          include(":app")
+          SETTINGS_GRADLE_EOF
+
+          cat << 'ROOT_GRADLE_EOF' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+              id("com.google.devtools.ksp") version "2.0.20-1.0.25" apply false
+          }
+          ROOT_GRADLE_EOF
+
+          cat << 'GRADLE_PROPS_EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          GRADLE_PROPS_EOF
+
+          cat << 'APP_GRADLE_EOF' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+              id("com.google.devtools.ksp")
+          }
+
+          android {
+              namespace = "com.droidshortcuts.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.droidshortcuts.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0.0"
+
+                  testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+                  vectorDrawables {
+                      useSupportLibrary = true
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              buildFeatures {
+                  compose = true
+              }
+
+              lint {
+                  abortOnError = false
+                  checkReleaseBuilds = false
+              }
+
+              packaging {
+                  resources {
+                      excludes += "/META-INF/{AL2.0,LGPL2.1}"
+                  }
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+              implementation("androidx.activity:activity-compose:1.9.2")
+
+              implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.ui:ui-graphics")
+              implementation("androidx.compose.ui:ui-tooling-preview")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
+
+              // Local SQLite persistence via Room + KSP
+              implementation("androidx.room:room-runtime:2.6.1")
+              implementation("androidx.room:room-ktx:2.6.1")
+              ksp("androidx.room:room-compiler:2.6.1")
+
+              // Reliable background scheduling across Doze & reboots
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+              // JVM unit testing (org.json included so JsonCodec tests execute real JSON parsing)
+              testImplementation("junit:junit:4.13.2")
+              testImplementation("org.json:json:20240303")
+          }
+          APP_GRADLE_EOF
+
+          cat << 'MANIFEST_EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- Minimal, strictly necessary permissions -->
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <!-- Package visibility for Android 11+ Open App picker and WhatsApp deep-links -->
+              <queries>
+                  <package android:name="com.whatsapp" />
+                  <package android:name="com.whatsapp.w4b" />
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="https" />
+                  </intent>
+              </queries>
+
+              <!-- allowBackup=false keeps local tokens and workflows private on this device -->
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.DroidShortcuts"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <!-- Restores WorkManager schedules automatically after reboot or app update -->
+                  <receiver
+                      android:name=".scheduler.BootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+
+              </application>
+
+          </manifest>
+          MANIFEST_EOF
+
+          cat << 'STRINGS_EOF' > app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">Droid Shortcuts</string>
+          </resources>
+          STRINGS_EOF
+
+          cat << 'THEMES_EOF' > app/src/main/res/values/themes.xml
+          <resources>
+              <style name="Theme.DroidShortcuts" parent="android:Theme.Material.Light.NoActionBar" />
+          </resources>
+          THEMES_EOF
+
+          cat << 'IC_BG_EOF' > app/src/main/res/drawable/ic_launcher_background.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#4F46E5"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#7C3AED"
+                  android:pathData="M0,54L108,0v108h-108z"
+                  android:fillAlpha="0.55" />
+          </vector>
+          IC_BG_EOF
+
+          cat << 'IC_FG_EOF' > app/src/main/res/drawable/ic_launcher_foreground.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:fillAlpha="0.88"
+                  android:pathData="M54,28 L76,42 L54,56 L32,42 Z" />
+              <path
+                  android:fillColor="#67E8F9"
+                  android:fillAlpha="0.92"
+                  android:pathData="M54,48 L76,62 L54,76 L32,62 Z" />
+          </vector>
+          IC_FG_EOF
+
+          cat << 'IC_STAT_EOF' > app/src/main/res/drawable/ic_stat_shortcut.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M12,3 L20,8 L12,13 L4,8 Z M12,11 L20,16 L12,21 L4,16 Z" />
+          </vector>
+          IC_STAT_EOF
+
+          cat << 'IC_MIPMAP_EOF' > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          IC_MIPMAP_EOF
+
+          cat << 'IC_MIPMAP_ROUND_EOF' > app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          IC_MIPMAP_ROUND_EOF
+
+      - name: Step 2 - Generate Data Layer, Automation Engine, and Scheduler
+        run: |
+          cat << 'MODELS_KT_EOF' > app/src/main/java/com/droidshortcuts/app/data/Models.kt
+          package com.droidshortcuts.app.data
+
+          import androidx.room.Entity
+          import androidx.room.PrimaryKey
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** Supported automation trigger categories. */
+          enum class TriggerType(val label: String) {
+              MANUAL("Manual Tap"),
+              TIME_OF_DAY("Time of Day"),
+              DAILY("Daily Schedule"),
+              WEEKLY("Weekly Schedule"),
+              SPECIFIC_DATETIME("Specific Date & Time")
+          }
+
+          /** Supported action blocks inside a workflow graph. */
+          enum class ActionType(
+              val label: String,
+              val category: String,
+              val colorHex: String,
+              val defaultDescription: String
+          ) {
+              OPEN_APP("Open App", "Apps & Activities", "#0A84FF", "Launch an installed Android app"),
+              LAUNCH_ACTIVITY("Launch Activity", "Apps & Activities", "#5E5CE6", "Start an explicit activity or intent URI"),
+              CUSTOM_MESSAGE("Custom Message", "Messaging & Alerts", "#30D158", "Build reusable message text with tokens"),
+              SHOW_NOTIFICATION("Show Notification", "Messaging & Alerts", "#FF9F0A", "Display a local Android alert"),
+              WAIT_DURATION("Wait Duration", "Flow & Scripting", "#64D2FF", "Pause before running the next block"),
+              REPEAT_ACTIONS("Repeat Previous", "Flow & Scripting", "#BF5AF2", "Re-run the preceding action multiple times"),
+              TOGGLE_WORKFLOW("Enable/Disable Flow", "Flow & Scripting", "#FF375F", "Switch another workflow on or off"),
+              WHATSAPP_INTENT("WhatsApp Reminder (₹0)", "WhatsApp", "#25D366", "Opens WhatsApp pre-filled (tap Send manually)"),
+              WHATSAPP_CLOUD_API("WhatsApp Cloud API", "WhatsApp", "#128C7E", "Auto-send via official Meta Business API")
+          }
+
+          /** Visual theme preference persisted locally. */
+          enum class ThemePreference(val label: String) {
+              SYSTEM("System"),
+              LIGHT("Light"),
+              DARK("Dark")
+          }
+
+          /** Single draggable/connectable node in the visual automation builder. */
+          data class ActionBlock(
+              val id: String,
+              val type: ActionType,
+              val title: String,
+              val subtitle: String = "",
+              val params: Map<String, String> = emptyMap(),
+              /** Null means follow next sequential block; "__END__" stops the flow; otherwise jump target ID. */
+              val nextBlockId: String? = null
+          )
+
+          /** Stored workflow definition in Room SQLite DB. */
+          @Entity(tableName = "workflows")
+          data class WorkflowEntity(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+              val name: String,
+              val description: String = "",
+              val accentHex: String = "#5E5CE6",
+              val isEnabled: Boolean = true,
+              val triggerType: String = TriggerType.MANUAL.name,
+              val triggerHour: Int = 8,
+              val triggerMinute: Int = 0,
+              /** Bitmask Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, Sat=32, Sun=64. */
+              val triggerDaysMask: Int = 127,
+              val triggerDateMillis: Long = 0L,
+              val actionsJson: String = "[]",
+              val createdAt: Long = System.currentTimeMillis(),
+              val updatedAt: Long = System.currentTimeMillis(),
+              val lastRunAt: Long? = null,
+              val runCount: Int = 0
+          ) {
+              fun parsedTriggerType(): TriggerType =
+                  runCatching { TriggerType.valueOf(triggerType) }.getOrDefault(TriggerType.MANUAL)
+          }
+
+          /** Execution history log for workflows and WhatsApp sends. */
+          @Entity(tableName = "execution_logs")
+          data class ExecutionLogEntity(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+              val workflowId: Long? = null,
+              val workflowName: String,
+              val startedAt: Long,
+              val finishedAt: Long,
+              /** SUCCESS | PARTIAL | FAILED | WAITING_USER */
+              val status: String,
+              val summary: String,
+              val details: String,
+              val isWhatsApp: Boolean = false
+          )
+
+          /** Dedicated WhatsApp automation schedule (supports both free intent reminder and official Cloud API). */
+          @Entity(tableName = "whatsapp_schedules")
+          data class WhatsAppScheduleEntity(
+              @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+              val title: String,
+              /** INTENT_REMINDER (free, manual tap) | CLOUD_API (official Meta Business Platform, automatic) */
+              val mode: String = "INTENT_REMINDER",
+              val audienceName: String = "Custom Audience",
+              val recipientsJson: String = "[]",
+              val messageBody: String = "",
+              val templateName: String = "",
+              val templateLang: String = "en_US",
+              val passBodyAsTemplateParam: Boolean = false,
+              val hour: Int = 9,
+              val minute: Int = 0,
+              /** Bitmask Mon=1 .. Sun=64 */
+              val daysMask: Int = 127,
+              val consentConfirmed: Boolean = false,
+              val isEnabled: Boolean = true,
+              val lastStatus: String = "Not run yet",
+              val lastSentAt: Long? = null,
+              val createdAt: Long = System.currentTimeMillis()
+          )
+
+          /** Installed app option displayed inside the Open App picker. */
+          data class InstalledAppInfo(
+              val appName: String,
+              val packageName: String
+          )
+
+          /** Shared constants and small formatting utilities. */
+          object AppConstants {
+              const val END_NODE_SENTINEL = "__END__"
+              const val MODE_INTENT_REMINDER = "INTENT_REMINDER"
+              const val MODE_CLOUD_API = "CLOUD_API"
+              const val PREFS_NAME = "droid_shortcuts_prefs"
+              const val KEY_THEME = "theme_pref"
+              const val KEY_GLOBAL_PAUSE = "global_pause"
+              const val KEY_WA_PHONE_ID = "wa_phone_number_id"
+              const val KEY_WA_ACCESS_TOKEN = "wa_access_token"
+              const val KEY_WA_API_VERSION = "wa_api_version"
+              const val DEFAULT_WA_API_VERSION = "v21.0"
+              const val CHANNEL_ALERTS = "droid_shortcuts_alerts"
+              const val CHANNEL_WHATSAPP = "droid_shortcuts_whatsapp"
+
+              val ACCENT_PALETTE = listOf(
+                  "#5E5CE6", "#0A84FF", "#30D158", "#FF9F0A",
+                  "#FF375F", "#25D366", "#BF5AF2", "#00B4D8"
+              )
+
+              val DAY_LABELS = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+              fun formatTime(hour: Int, minute: Int): String =
+                  String.format(Locale.getDefault(), "%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
+
+              fun formatTimestamp(millis: Long): String =
+                  SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(millis))
+
+              fun formatDate(millis: Long): String =
+                  SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(millis))
+
+              fun formatDaysMask(mask: Int): String {
+                  if (ma
